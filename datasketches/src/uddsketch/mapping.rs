@@ -170,12 +170,33 @@ impl Mapping {
         let lo_q52 = lo_raw.clamp(i128::from(MIN_LOG2_Q52), i128::from(MAX_LOG2_Q52)) as i64;
         let hi_q52 = hi_raw.clamp(i128::from(MIN_LOG2_Q52), i128::from(MAX_LOG2_Q52)) as i64;
 
-        let a = exp2_q52(lo_q52);
-        let b = exp2_q52(hi_q52);
+        let [[a]] = exp2_q52([[lo_q52]]);
+        let [[b]] = exp2_q52([[hi_q52]]);
         if a >= b {
             return a;
         }
         (a / (0.5 + 0.5 * (a / b))).clamp(a, b)
+    }
+
+    /// Returns [`value_at_level`](Self::value_at_level) for each of `keys`, bit for bit, evaluating
+    /// the lanes in lockstep so their independent polynomial chains overlap.
+    #[inline(always)]
+    pub fn values_at_level<const K: usize>(self, keys: [i64; K], num_collapses: u8) -> [f64; K] {
+        let level_step = i128::from(self.step) << num_collapses;
+        let clamp_q52 =
+            |raw: i128| raw.clamp(i128::from(MIN_LOG2_Q52), i128::from(MAX_LOG2_Q52)) as i64;
+        let lo_q52 = keys.map(|key| clamp_q52(i128::from(key - 1).saturating_mul(level_step)));
+        let hi_q52 =
+            keys.map(|key| clamp_q52(i128::from(key).saturating_mul(level_step).saturating_add(1)));
+
+        let [a, b] = exp2_q52([lo_q52, hi_q52]);
+        std::array::from_fn(|i| {
+            let (a, b) = (a[i], b[i]);
+            // Clamping to `[a, max(a, b)]` keeps the select branchless; it equals `[a, b]` whenever
+            // the harmonic mean is taken.
+            let harmonic = (a / (0.5 + 0.5 * (a / b))).clamp(a, b.max(a));
+            if a >= b { a } else { harmonic }
+        })
     }
 }
 
@@ -250,27 +271,51 @@ fn atanh_log2_q52_wide(alpha: f64) -> i64 {
     (alpha * TWO_LOG2_E_Q52 * series) as i64
 }
 
-/// Deterministic inverse of `log2_q52` over `[MIN_LOG2_Q52, MAX_LOG2_Q52]`.
-fn exp2_q52(q52: i64) -> f64 {
-    debug_assert!((MIN_LOG2_Q52..=MAX_LOG2_Q52).contains(&q52));
-    let mut exp = (q52 >> 52) as i32;
-    let rem = q52 & (LOG_UNIT - 1);
-    let signed_rem = if rem > (LOG_UNIT >> 1) {
-        exp += 1;
-        rem - LOG_UNIT
-    } else {
-        rem
-    };
-
-    let t = (signed_rem as f64) * INV_LOG_UNIT_F64 * LN_2;
-    let mut poly = 1.0 / 6_227_020_800.0; // 1 / 13!
-    for k in (1..=12).rev() {
-        poly = poly * t + 1.0 / factorial(k);
+/// Lane-wise deterministic inverse of `log2_q52` over `[MIN_LOG2_Q52, MAX_LOG2_Q52]`.
+#[inline(always)]
+fn exp2_q52<const K: usize, const N: usize>(q52: [[i64; K]; N]) -> [[f64; K]; N] {
+    let mut exp = [[0i32; K]; N];
+    let mut t = [[0.0f64; K]; N];
+    for row in 0..N {
+        for i in 0..K {
+            let q52 = q52[row][i];
+            debug_assert!((MIN_LOG2_Q52..=MAX_LOG2_Q52).contains(&q52));
+            exp[row][i] = (q52 >> 52) as i32;
+            let rem = q52 & (LOG_UNIT - 1);
+            let signed_rem = if rem > (LOG_UNIT >> 1) {
+                exp[row][i] += 1;
+                rem - LOG_UNIT
+            } else {
+                rem
+            };
+            t[row][i] = (signed_rem as f64) * INV_LOG_UNIT_F64 * LN_2;
+        }
     }
-    let mantissa = 1.0 + t * poly;
 
-    scale_exp2(mantissa, exp)
+    // Each lane runs the same Horner sequence; interleaving the lanes overlaps their latency.
+    let mut poly = [[INV_FACTORIAL[13]; K]; N];
+    for &coeff in INV_FACTORIAL[1..13].iter().rev() {
+        for row in 0..N {
+            for i in 0..K {
+                poly[row][i] = poly[row][i] * t[row][i] + coeff;
+            }
+        }
+    }
+    std::array::from_fn(|row| {
+        std::array::from_fn(|i| scale_exp2(1.0 + t[row][i] * poly[row][i], exp[row][i]))
+    })
 }
+
+/// `1 / k!` for `k` in `0..=13`, the Taylor coefficients of `exp`.
+const INV_FACTORIAL: [f64; 14] = {
+    let mut table = [1.0; 14];
+    let mut k = 1;
+    while k < 14 {
+        table[k] = 1.0 / factorial(k as u32);
+        k += 1;
+    }
+    table
+};
 
 const fn factorial(n: u32) -> f64 {
     let mut acc = 1u64;
@@ -302,6 +347,32 @@ fn scale_exp2(value: f64, exp: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_values_match_scalar_bit_for_bit() {
+        fn check<const K: usize>(mapping: Mapping, keys: [i64; K], level: u8) {
+            let batched = mapping.values_at_level(keys, level);
+            for (key, value) in keys.into_iter().zip(batched) {
+                let scalar = mapping.value_at_level(key, level);
+                assert_eq!(value.to_bits(), scalar.to_bits(), "key={key} level={level}");
+            }
+        }
+        for alpha in [1e-6, 1e-4, 0.01, 0.2] {
+            let mapping = Mapping::new(alpha);
+            for level in [0u8, 1, 9, 20] {
+                let (min_key, max_key) = mapping.key_bounds(level);
+                let span = max_key - min_key;
+                let keys: [i64; 16] = std::array::from_fn(|i| match i % 4 {
+                    0 => min_key + i as i64,
+                    1 => max_key - i as i64,
+                    _ => min_key + span / 17 * i as i64,
+                });
+                check(mapping, keys, level);
+                check(mapping, [keys[0], keys[1]], level);
+                check(mapping, [keys[2]], level);
+            }
+        }
+    }
 
     #[test]
     fn anchor_table_matches_binary_logarithm() {
@@ -393,7 +464,7 @@ mod tests {
             f64::MAX.to_bits(),
         ] {
             let x = f64::from_bits(bits);
-            let y = exp2_q52(log2_q52(x));
+            let [[y]] = exp2_q52([[log2_q52(x)]]);
             assert!(y.is_finite() && y > 0.0);
             let rel = (y - x).abs() / x;
             assert!(rel <= 4.0 * f64::EPSILON, "x={x:e}, y={y:e}, rel={rel:e}");

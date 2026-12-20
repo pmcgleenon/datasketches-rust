@@ -27,8 +27,11 @@ use crate::uddsketch::MIN_MAX_BUCKETS;
 use crate::uddsketch::mapping::Mapping;
 use crate::uddsketch::serialization::deserialize_sketch;
 use crate::uddsketch::serialization::serialize_sketch;
+use crate::uddsketch::store::Bucket;
 use crate::uddsketch::store::BucketStore;
 use crate::uddsketch::store::key_at_rank_in_slice;
+use crate::uddsketch::store::seek_back;
+use crate::uddsketch::store::seek_front;
 
 /// Uniform DDSketch (`UDDSketch`) for reproducible quantile estimation with a relative value error
 /// bound.
@@ -395,12 +398,61 @@ impl UddSketch {
         if self.is_empty() {
             return Ok(None);
         }
-        Ok(Some(
-            ranks
-                .iter()
-                .map(|&rank| self.quantile_unchecked(rank))
-                .collect(),
-        ))
+        // A request with at most one interior rank gains nothing from a shared walk.
+        if ranks
+            .iter()
+            .filter(|&&rank| rank != 0.0 && rank != 1.0)
+            .count()
+            <= 1
+        {
+            return Ok(Some(
+                ranks
+                    .iter()
+                    .map(|&rank| self.quantile_unchecked(rank))
+                    .collect(),
+            ));
+        }
+        Ok(Some(self.quantiles_batched(ranks)))
+    }
+
+    /// Returns estimates for `ranks` on a non-empty sketch, for requests with at least two
+    /// interior ranks. Kept out of line so the scalar path in [`quantiles`](Self::quantiles) stays
+    /// small.
+    #[inline(never)]
+    fn quantiles_batched(&self, ranks: &[f64]) -> Vec<f64> {
+        if self.min == self.max {
+            return vec![self.min; ranks.len()];
+        }
+
+        let total_weight = self.total_weight;
+        let mut estimates = vec![0.0; ranks.len()];
+        if ranks.is_sorted() {
+            // Exact endpoints sit at the ends of a nondecreasing request.
+            let start = ranks.partition_point(|&rank| rank == 0.0);
+            let end = ranks.partition_point(|&rank| rank < 1.0);
+            estimates[..start].fill(self.min);
+            estimates[end..].fill(self.max);
+            let interior = &ranks[start..end];
+            self.resolve_quantile_targets(
+                interior.len(),
+                |j| (lower_quantile_index(interior[j], total_weight), start + j),
+                &mut estimates,
+            );
+        } else {
+            let mut targets = Vec::with_capacity(ranks.len());
+            for (index, &rank) in ranks.iter().enumerate() {
+                if rank == 0.0 {
+                    estimates[index] = self.min;
+                } else if rank == 1.0 {
+                    estimates[index] = self.max;
+                } else {
+                    targets.push((lower_quantile_index(rank, total_weight), index));
+                }
+            }
+            targets.sort_unstable_by_key(|&(target, _)| target);
+            self.resolve_quantile_targets(targets.len(), |j| targets[j], &mut estimates);
+        }
+        estimates
     }
 
     /// Serializes this sketch into bytes in the DataSketches UDDSketch binary format.
@@ -495,6 +547,96 @@ impl UddSketch {
         }
     }
 
+    /// Writes estimates for `count` `(target, output index)` pairs that `target_at` yields in
+    /// ascending target order into `estimates`, which must hold `0.0` at every listed index.
+    ///
+    /// Each store is walked at most once: targets in the lower half of its weight from the front
+    /// and the rest from the back, so no target is reached by a longer walk than
+    /// [`quantile_unchecked`](Self::quantile_unchecked) takes.
+    fn resolve_quantile_targets(
+        &self,
+        count: usize,
+        target_at: impl Fn(usize) -> (u64, usize),
+        estimates: &mut [f64],
+    ) {
+        // First position in `from..count` whose target is at least `bound`.
+        let first_at_least = |from: usize, bound: u64| {
+            let (mut lo, mut hi) = (from, count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if target_at(mid).0 < bound {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let neg_weight = self.neg.total_weight();
+        let pos_weight = self.pos.total_weight();
+        let zero_end = neg_weight + self.zero_weight;
+        let neg_end = if neg_weight == 0 {
+            0
+        } else {
+            first_at_least(0, neg_weight)
+        };
+        let pos_start = if self.zero_weight == 0 {
+            neg_end
+        } else {
+            first_at_least(neg_end, zero_end)
+        };
+        // Targets in `neg_end..pos_start` fall in the zero bucket, whose estimates start at `0.0`.
+
+        if neg_end > 0 {
+            // Negative magnitudes are stored in ascending `abs(x)` order, which is descending
+            // signed order; invert the zero-based rank within the negative partition.
+            let magnitude_at = |j: usize| {
+                let (target, index) = target_at(j);
+                (neg_weight - 1 - target, index)
+            };
+            let split = first_at_least(0, neg_weight - 1 - neg_weight / 2).min(neg_end);
+            let buckets = self.neg.sorted_buckets();
+            let mut sink = EstimateSink::new(self, true);
+            walk_front(
+                buckets,
+                (split..neg_end).rev().map(magnitude_at),
+                &mut sink,
+                estimates,
+            );
+            walk_back(
+                buckets,
+                neg_weight,
+                (0..split).map(magnitude_at),
+                &mut sink,
+                estimates,
+            );
+            sink.flush(estimates);
+        }
+        if pos_start < count {
+            let local_at = |j: usize| {
+                let (target, index) = target_at(j);
+                (target - zero_end, index)
+            };
+            let split = first_at_least(pos_start, zero_end + pos_weight / 2 + 1);
+            let buckets = self.pos.sorted_buckets();
+            let mut sink = EstimateSink::new(self, false);
+            walk_front(
+                buckets,
+                (pos_start..split).map(local_at),
+                &mut sink,
+                estimates,
+            );
+            walk_back(
+                buckets,
+                pos_weight,
+                (split..count).rev().map(local_at),
+                &mut sink,
+                estimates,
+            );
+            sink.flush(estimates);
+        }
+    }
+
     fn quantile_unchecked(&self, rank: f64) -> f64 {
         if rank == 0.0 || self.min == self.max {
             return self.min;
@@ -521,6 +663,123 @@ impl UddSketch {
             let estimate = self.mapping.value_at_level(key, self.num_collapses);
             estimate.clamp(self.min, self.max)
         }
+    }
+}
+
+/// Most distinct bucket keys an [`EstimateSink`] evaluates together.
+const ESTIMATE_LANES: usize = 16;
+
+/// Turns `(bucket key, output index)` pairs from one store into clamped estimates, evaluating
+/// up to [`ESTIMATE_LANES`] distinct keys at a time.
+struct EstimateSink {
+    mapping: Mapping,
+    num_collapses: u8,
+    negate: bool,
+    min: f64,
+    max: f64,
+    keys: [i64; ESTIMATE_LANES],
+    num_keys: usize,
+    /// Output index and `keys` slot of each pending estimate.
+    pending: [(usize, u8); ESTIMATE_LANES],
+    num_pending: usize,
+}
+
+impl EstimateSink {
+    fn new(sketch: &UddSketch, negate: bool) -> Self {
+        Self {
+            mapping: sketch.mapping,
+            num_collapses: sketch.num_collapses,
+            negate,
+            min: sketch.min,
+            max: sketch.max,
+            keys: [0; ESTIMATE_LANES],
+            num_keys: 0,
+            pending: [(0, 0); ESTIMATE_LANES],
+            num_pending: 0,
+        }
+    }
+
+    /// Queues the estimate for bucket `key` at `estimates[index]`. Consecutive pushes of the same
+    /// key share one evaluation.
+    #[inline(always)]
+    fn push(&mut self, key: i64, index: usize, estimates: &mut [f64]) {
+        if self.num_pending == ESTIMATE_LANES {
+            self.flush(estimates);
+        }
+        if self.num_keys == 0 || self.keys[self.num_keys - 1] != key {
+            self.keys[self.num_keys] = key;
+            self.num_keys += 1;
+        }
+        self.pending[self.num_pending] = (index, (self.num_keys - 1) as u8);
+        self.num_pending += 1;
+    }
+
+    /// Writes every queued estimate.
+    fn flush(&mut self, estimates: &mut [f64]) {
+        match self.num_keys {
+            0 => return,
+            1 => self.write::<1>(estimates),
+            2 => self.write::<2>(estimates),
+            3..=4 => self.write::<4>(estimates),
+            5..=8 => self.write::<8>(estimates),
+            _ => self.write::<ESTIMATE_LANES>(estimates),
+        }
+        self.num_keys = 0;
+        self.num_pending = 0;
+    }
+
+    /// Evaluates the first `K` key slots and writes the pending estimates; slots past `num_keys`
+    /// repeat the first key so every lane holds a valid input.
+    #[inline(always)]
+    fn write<const K: usize>(&self, estimates: &mut [f64]) {
+        let keys: [i64; K] = std::array::from_fn(|i| {
+            if i < self.num_keys {
+                self.keys[i]
+            } else {
+                self.keys[0]
+            }
+        });
+        let values = self.mapping.values_at_level(keys, self.num_collapses);
+        for &(index, slot) in &self.pending[..self.num_pending] {
+            let magnitude = values[usize::from(slot)];
+            let signed = if self.negate { -magnitude } else { magnitude };
+            estimates[index] = signed.clamp(self.min, self.max);
+        }
+    }
+}
+
+/// Feeds `sink` the bucket key holding each store-local target, given in ascending order.
+#[inline(always)]
+fn walk_front(
+    buckets: &[Bucket],
+    targets: impl Iterator<Item = (u64, usize)>,
+    sink: &mut EstimateSink,
+    estimates: &mut [f64],
+) {
+    let (mut rest, mut acc, mut key) = (buckets, 0, 0);
+    for (target, index) in targets {
+        if target >= acc {
+            key = seek_front(&mut rest, &mut acc, target);
+        }
+        sink.push(key, index, estimates);
+    }
+}
+
+/// Feeds `sink` the bucket key holding each store-local target, given in descending order.
+#[inline(always)]
+fn walk_back(
+    buckets: &[Bucket],
+    total_weight: u64,
+    targets: impl Iterator<Item = (u64, usize)>,
+    sink: &mut EstimateSink,
+    estimates: &mut [f64],
+) {
+    let (mut rest, mut rem, mut key) = (buckets, total_weight, 0);
+    for (target, index) in targets {
+        if target < rem {
+            key = seek_back(&mut rest, &mut rem, target);
+        }
+        sink.push(key, index, estimates);
     }
 }
 
